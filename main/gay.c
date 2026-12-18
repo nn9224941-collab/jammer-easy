@@ -1,364 +1,201 @@
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
-#include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/event_groups.h"
-#include "driver/gpio.h"
-#include "driver/i2c_master.h"
-#include "rom/ets_sys.h"
-#include "esp_wifi.h"
-#include "esp_event.h"
 #include "esp_log.h"
-#include "nvs_flash.h"
-#include "esp_sntp.h"
-#include "dht.h"
+#include "driver/spi_master.h"
+#include "driver/gpio.h"
 
-#define WIFI_SSID     "WIFI 2.4g"
-#define WIFI_PASS     "WIFI_PASS"
+static const char *TAG = "NRF_JAMMER";
 
-#define BUTTON_PIN    GPIO_NUM_12
-#define LED_PIN       GPIO_NUM_2
-#define DHT_PIN       GPIO_NUM_14
+// ===================== Пины NRF24L01 =====================
+#define NRF_CE_PIN    4
+#define NRF_CSN_PIN   5
+#define NRF_SCK_PIN   18
+#define NRF_MOSI_PIN  23
+#define NRF_MISO_PIN  19
 
-#define I2C_SDA_PIN   GPIO_NUM_25
-#define I2C_SCL_PIN   GPIO_NUM_26
-#define LCD_ADDR      0x27
+// ===================== Регистры NRF24L01 =====================
+#define NRF_CONFIG       0x00
+#define NRF_EN_AA        0x01
+#define NRF_EN_RXADDR    0x02
+#define NRF_SETUP_AW     0x03
+#define NRF_SETUP_RETR   0x04
+#define NRF_RF_CH        0x05
+#define NRF_RF_SETUP     0x06
+#define NRF_STATUS       0x07
 
-#define LCD_RS        (1 << 0)
-#define LCD_EN        (1 << 2)
-#define LCD_BACKLIGHT (1 << 3)
+#define NRF_CMD_W_REGISTER 0x20
+#define NRF_CMD_R_REGISTER 0x00
 
-static i2c_master_dev_handle_t lcd_dev;
-static bool backlight_on = false;
-static EventGroupHandle_t s_wifi_event_group;
-#define WIFI_CONNECTED_BIT BIT0
+// ===================== Состояние =====================
+static volatile bool jamming = false;
+static volatile int  mode    = 0;   // 0 = Wi-Fi, 1 = Bluetooth
 
-static void pcf8574_write(uint8_t data)
+static spi_device_handle_t nrf_spi;
+
+// ===================== SPI =====================
+static uint8_t nrf_read_reg(uint8_t reg)
 {
-    uint8_t buf = data | (backlight_on ? LCD_BACKLIGHT : 0);
-    i2c_master_transmit(lcd_dev, &buf, 1, 100);
+    uint8_t tx[2] = { (uint8_t)(NRF_CMD_R_REGISTER | reg), 0x00 };
+    uint8_t rx[2] = { 0 };
+    spi_transaction_t t = {
+        .length    = 16,
+        .tx_buffer = tx,
+        .rx_buffer = rx,
+    };
+    spi_device_transmit(nrf_spi, &t);
+    return rx[1];
 }
 
-static void lcd_pulse_enable(uint8_t data)
+static void nrf_write_reg(uint8_t reg, uint8_t val)
 {
-    pcf8574_write(data | LCD_EN);
-    ets_delay_us(50);
-    pcf8574_write(data & ~LCD_EN);
-    ets_delay_us(100);
+    uint8_t tx[2] = { (uint8_t)(NRF_CMD_W_REGISTER | reg), val };
+    spi_transaction_t t = {
+        .length    = 16,
+        .tx_buffer = tx,
+    };
+    spi_device_transmit(nrf_spi, &t);
 }
 
-static void lcd_write_4bits(uint8_t nibble)
-{
-    pcf8574_write(nibble);
-    ets_delay_us(20);
-    lcd_pulse_enable(nibble);
-}
+static void nrf_ce_low(void)  { gpio_set_level(NRF_CE_PIN, 0); }
+static void nrf_ce_high(void) { gpio_set_level(NRF_CE_PIN, 1); }
 
-static void lcd_send(uint8_t value, uint8_t mode)
+// ===================== Инициализация NRF =====================
+static void nrf_init(void)
 {
-    uint8_t high = (value & 0xF0) | mode;
-    uint8_t low  = ((value << 4) & 0xF0) | mode;
-    lcd_write_4bits(high);
-    lcd_write_4bits(low);
-}
+    spi_bus_config_t buscfg = {
+        .mosi_io_num     = NRF_MOSI_PIN,
+        .miso_io_num     = NRF_MISO_PIN,
+        .sclk_io_num     = NRF_SCK_PIN,
+        .quadwp_io_num   = -1,
+        .quadhd_io_num   = -1,
+        .max_transfer_sz = 32,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
 
-static void lcd_cmd(uint8_t cmd)
-{
-    lcd_send(cmd, 0);
-    if (cmd == 0x01 || cmd == 0x02) {
-        vTaskDelay(pdMS_TO_TICKS(5));
-    }
-}
+    spi_device_interface_config_t devcfg = {
+        .clock_speed_hz = 8 * 1000 * 1000,
+        .mode           = 0,
+        .spics_io_num   = NRF_CSN_PIN,
+        .queue_size     = 1,
+    };
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &devcfg, &nrf_spi));
 
-static void lcd_char(char c)
-{
-    lcd_send((uint8_t)c, LCD_RS);
-}
+    gpio_config_t io = {
+        .pin_bit_mask = (1ULL << NRF_CE_PIN),
+        .mode         = GPIO_MODE_OUTPUT,
+    };
+    gpio_config(&io);
+    nrf_ce_low();
 
-static void lcd_print(const char *str)
-{
-    while (*str) {
-        lcd_char(*str++);
-    }
-}
+    // Power up, TX mode, CRC enabled
+    nrf_write_reg(NRF_CONFIG, 0x0E);
+    // No auto-ack
+    nrf_write_reg(NRF_EN_AA, 0x00);
+    // RX pipes off
+    nrf_write_reg(NRF_EN_RXADDR, 0x00);
+    // 5-byte address
+    nrf_write_reg(NRF_SETUP_AW, 0x03);
+    // No retries
+    nrf_write_reg(NRF_SETUP_RETR, 0x00);
 
-static void lcd_clear(void)
-{
-    lcd_cmd(0x01);
-}
+    // CONT_WAVE = 0x80, PLL_LOCK = 0x10, 2 Mbps = 0x08, PA_MAX = 0x06 → 0x9E
+    nrf_write_reg(NRF_RF_SETUP, 0x9E);
 
-static void lcd_set_cursor(uint8_t col, uint8_t row)
-{
-    uint8_t row_offsets[] = {0x00, 0x40};
-    lcd_cmd(0x80 | (col + row_offsets[row]));
-}
+    nrf_write_reg(NRF_RF_CH, 0x02);
 
-static void lcd_init(void)
-{
-    vTaskDelay(pdMS_TO_TICKS(100));
-    lcd_write_4bits(0x30);
     vTaskDelay(pdMS_TO_TICKS(10));
-    lcd_write_4bits(0x30);
-    vTaskDelay(pdMS_TO_TICKS(5));
-    lcd_write_4bits(0x30);
-    vTaskDelay(pdMS_TO_TICKS(5));
 
-    lcd_write_4bits(0x20);
-    vTaskDelay(pdMS_TO_TICKS(5));
-
-    lcd_cmd(0x28);
-    lcd_cmd(0x08);
-    lcd_clear();
-    lcd_cmd(0x06);
-    lcd_cmd(0x0C);
+    uint8_t status = nrf_read_reg(NRF_STATUS);
+    ESP_LOGI(TAG, "NRF24L01 initialized, STATUS=0x%02X", status);
 }
 
-static void wifi_event_handler(void *arg, esp_event_base_t event_base,
-                               int32_t event_id, void *event_data)
+// ===================== Constant carrier =====================
+// Включает непрерывную несущую на канале, держит её hold_ms,
+// затем аккуратно выключает CE, чтобы можно было переключить канал.
+static void nrf_const_carrier(uint8_t channel, uint32_t hold_ms)
 {
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        esp_wifi_connect();
-    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+    nrf_ce_low();
+    nrf_write_reg(NRF_RF_CH, channel);
+    nrf_ce_high();
+    vTaskDelay(pdMS_TO_TICKS(hold_ms));
+    nrf_ce_low();
+    vTaskDelay(pdMS_TO_TICKS(1));
+}
+
+// ===================== Задача помех =====================
+static void jammer_task(void *pvParameters)
+{
+    while (1) {
+        if (!jamming) {
+            nrf_ce_low();
+            vTaskDelay(pdMS_TO_TICKS(200));
+            continue;
+        }
+
+        if (mode == 0) {
+            // Wi-Fi: 2401..2473 МГц → каналы NRF 1..73
+            for (int ch = 1; ch <= 73; ch++) {
+                nrf_const_carrier((uint8_t)ch, 15);
+                if (!jamming) break;
+            }
+        } else {
+            // Bluetooth: 2402..2480 МГц → каналы NRF 2..80
+            for (int ch = 2; ch <= 80; ch++) {
+                nrf_const_carrier((uint8_t)ch, 15);
+                if (!jamming) break;
+            }
+        }
     }
 }
 
-static void wifi_init_sta(void)
+// ===================== Консоль =====================
+static void console_task(void *pvParameters)
 {
-    s_wifi_event_group = xEventGroupCreate();
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
-
-    wifi_config_t wifi_config = {
-        .sta = {
-            .ssid = WIFI_SSID,
-            .password = WIFI_PASS,
-        },
-    };
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_start());
-}
-
-static void time_sync_init(void)
-{
-    setenv("TZ", "MSK-3", 1);
-    tzset();
-
-    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-    esp_sntp_setservername(0, "ru.pool.ntp.org");
-    esp_sntp_setservername(1, "pool.ntp.org");
-    esp_sntp_init();
-}
-
-static void set_manual_time(int hour, int min)
-{
-    time_t now;
-    struct tm t_info;
-    time(&now);
-    localtime_r(&now, &t_info);
-
-    t_info.tm_hour = hour;
-    t_info.tm_min  = min;
-    t_info.tm_sec  = 0;
-
-    time_t t = mktime(&t_info);
-    struct timeval tv = { .tv_sec = t, .tv_usec = 0 };
-    settimeofday(&tv, NULL);
-}
-
-void app_main(void)
-{
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
-
-    gpio_reset_pin(LED_PIN);
-    gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
-    gpio_set_level(LED_PIN, 0);
-
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << BUTTON_PIN),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE
-    };
-    gpio_config(&io_conf);
-
-    i2c_master_bus_config_t bus_cfg = {
-        .clk_source = I2C_CLK_SRC_DEFAULT,
-        .i2c_port = I2C_NUM_0,
-        .scl_io_num = I2C_SCL_PIN,
-        .sda_io_num = I2C_SDA_PIN,
-        .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,
-    };
-    i2c_master_bus_handle_t bus_handle;
-    ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &bus_handle));
-
-    i2c_device_config_t dev_cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = LCD_ADDR,
-        .scl_speed_hz = 50000,
-    };
-    ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_cfg, &lcd_dev));
-
-    lcd_init();
-    wifi_init_sta();
-    time_sync_init();
-
-    const char *weekdays[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
-    // 0 = выключен, 1 = время и дата, 2 = температура и влажность, 3 = MADE BY NAZAR, 4 = часы, 5 = минуты
-    int screen_state = 0;
-    int edit_hour = 12, edit_min = 0;
-    int last_sec = -1;
-
-    float temperature = 0.0f;
-    float humidity = 0.0f;
-    bool dht_ok = false;
-    bool dht_updated = true;
-    int dht_timer = 2000;
+    ESP_LOGI(TAG, "Commands: 1=WiFi(NRF), 2=Bluetooth(NRF), 0=OFF, s=status");
 
     while (1) {
-        // Опрос датчика DHT11 раз в 2 секунды
-        dht_timer += 20;
-        if (dht_timer >= 2000) {
-            dht_timer = 0;
-            if (dht_read_float_data(DHT_TYPE_DHT11, DHT_PIN, &humidity, &temperature) == ESP_OK) {
-                dht_ok = true;
-            }
-            dht_updated = true;
+        int c = getchar();
+        if (c == EOF) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
         }
 
-        // Проверка кнопки
-        if (gpio_get_level(BUTTON_PIN) == 0) {
-            uint32_t hold_ms = 0;
-            while (gpio_get_level(BUTTON_PIN) == 0) {
-                vTaskDelay(pdMS_TO_TICKS(20));
-                hold_ms += 20;
-            }
-
-            backlight_on = true;
-
-            if (hold_ms >= 800) {
-                // Долгое нажатие — ручная настройка часов и минут
-                if (screen_state != 4 && screen_state != 5) {
-                    time_t now;
-                    struct tm t_info;
-                    time(&now);
-                    localtime_r(&now, &t_info);
-                    edit_hour = t_info.tm_hour;
-                    edit_min  = t_info.tm_min;
-                    screen_state = 4;
-                } else if (screen_state == 4) {
-                    screen_state = 5;
-                } else {
-                    set_manual_time(edit_hour, edit_min);
-                    screen_state = 1;
-                }
-            } else {
-                // Короткое нажатие — переключение по кругу: Время -> Темп/Влага -> MADE BY NAZAR
-                if (screen_state == 0 || screen_state == 3) {
-                    screen_state = 1; // Экран 1: Время и дата
-                } else if (screen_state == 1) {
-                    screen_state = 2; // Экран 2: Температура и влажность
-                } else if (screen_state == 2) {
-                    screen_state = 3; // Экран 3: Заставка MADE BY NAZAR
-                } else if (screen_state == 4) {
-                    edit_hour = (edit_hour + 1) % 24;
-                } else if (screen_state == 5) {
-                    edit_min = (edit_min + 1) % 60;
-                }
-            }
-
-            lcd_clear();
-            if (screen_state == 3) {
-                lcd_set_cursor(4, 0);
-                lcd_print("MADE BY");
-                lcd_set_cursor(5, 1);
-                lcd_print("NAZAR");
-            }
-            last_sec = -1;
-            dht_updated = true;
+        switch (c) {
+            case '1':
+                mode = 0;
+                jamming = true;
+                ESP_LOGI(TAG, "Wi-Fi jamming ON (NRF channels 1..73)");
+                break;
+            case '2':
+                mode = 1;
+                jamming = true;
+                ESP_LOGI(TAG, "Bluetooth jamming ON (NRF channels 2..80)");
+                break;
+            case '0':
+                jamming = false;
+                ESP_LOGI(TAG, "Jamming OFF");
+                break;
+            case 's':
+                ESP_LOGI(TAG, "Status: mode=%s jamming=%s",
+                         mode == 0 ? "WiFi" : "BT",
+                         jamming ? "ON" : "OFF");
+                break;
+            default:
+                break;
         }
-
-        // Экран 1: Время и дата MSK
-        if (screen_state == 1) {
-            time_t now;
-            struct tm t_info;
-            time(&now);
-            localtime_r(&now, &t_info);
-
-            if (t_info.tm_sec != last_sec) {
-                last_sec = t_info.tm_sec;
-                char line1[32];
-                char line2[32];
-
-                if (t_info.tm_year < (2025 - 1900)) {
-                    lcd_set_cursor(0, 0);
-                    lcd_print(" Syncing MSK... ");
-                    lcd_set_cursor(0, 1);
-                    lcd_print("  Check Wi-Fi   ");
-                } else {
-                    snprintf(line1, sizeof(line1), "  %02d:%02d:%02d MSK  ",
-                             t_info.tm_hour, t_info.tm_min, t_info.tm_sec);
-                    snprintf(line2, sizeof(line2), " %02d.%02d.%04d %s ",
-                             t_info.tm_mday, t_info.tm_mon + 1, t_info.tm_year + 1900,
-                             weekdays[t_info.tm_wday & 7]);
-
-                    lcd_set_cursor(0, 0);
-                    lcd_print(line1);
-                    lcd_set_cursor(0, 1);
-                    lcd_print(line2);
-                }
-            }
-        }
-        // Экран 2: Температура и влажность DHT11
-        else if (screen_state == 2) {
-            if (dht_updated) {
-                dht_updated = false;
-                char line1[32];
-                char line2[32];
-
-                if (dht_ok) {
-                    snprintf(line1, sizeof(line1), "Temp:     %2.0f C  ", temperature);
-snprintf(line2, sizeof(line2), "Humidity: %2.0f %%  ", humidity);
-} else {
-snprintf(line1, sizeof(line1), "Temp:     -- C  ");
-snprintf(line2, sizeof(line2), "Humidity: -- %%  ");
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
-lcd_set_cursor(0, 0);
-lcd_print(line1);
-lcd_set_cursor(0, 1);
-lcd_print(line2);
-}
-}
-// Экран 4-5: Ручная настройка времени
-else if (screen_state == 4 || screen_state == 5) {
-char line1[32];
-char line2[32];
-snprintf(line1, sizeof(line1), "Set %s:", (screen_state == 4) ? "HOUR" : "MINUTE");
-snprintf(line2, sizeof(line2), "     %02d:%02d      ", edit_hour, edit_min);
-lcd_set_cursor(0, 0);
-lcd_print(line1);
-lcd_set_cursor(0, 1);
-lcd_print(line2);
-}
-vTaskDelay(pdMS_TO_TICKS(20));
-}
+
+// ===================== Точка входа =====================
+void app_main(void)
+{
+    nrf_init();
+
+    xTaskCreate(jammer_task,  "jammer",  8192, NULL, 5, NULL);
+    xTaskCreate(console_task, "console", 4096, NULL, 4, NULL);
+
+    ESP_LOGI(TAG, "System ready. NRF-only autonomous jammer.");
 }
